@@ -417,6 +417,18 @@ public class DefaultGradientTape(
 
     private val backwardOps = mutableListOf<BackwardOp<*, *>>()
 
+    /**
+     * When true, [computeGradients] leaves the operations of the backward pass on the tape, after
+     * those of the forward pass, so that [toComputeGraph] gives one graph that computes the
+     * values and the gradients. By default the backward pass is not recorded.
+     *
+     * Trial for the export of a backward pass; see `BackwardExportTrialTest`.
+     */
+    public var recordBackwardPass: Boolean = false
+
+    /** True while a recorded backward pass runs: its operations are traced, and get no backward rule of their own. */
+    private var inRecordedBackward: Boolean = false
+
     override fun <T : DType, V> computeGradients(
         targets: List<Tensor<T, V>>,
         sources: List<Tensor<T, V>>
@@ -424,7 +436,7 @@ public class DefaultGradientTape(
         if (!computeGradients) return emptyMap()
         if (_recordingStrategy is sk.ainet.tape.NoOpRecordingStrategy) return emptyMap()
         val prevStrategy = _recordingStrategy
-        _recordingStrategy = sk.ainet.tape.NoOpRecordingStrategy()
+        if (recordBackwardPass) inRecordedBackward = true else _recordingStrategy = sk.ainet.tape.NoOpRecordingStrategy()
         try {
             val gradMap = mutableMapOf<String, Tensor<*, *>>() // Key by Tensor ID
 
@@ -482,6 +494,7 @@ public class DefaultGradientTape(
             }
         } finally {
             _recordingStrategy = prevStrategy
+            inRecordedBackward = false
         }
     }
 
@@ -510,6 +523,7 @@ public class DefaultGradientTape(
     ) {
         super.recordOperation(operation, inputs, outputs)
         if (!computeGradients || _recordingStrategy is sk.ainet.tape.NoOpRecordingStrategy) return
+        if (inRecordedBackward) return
         val out = outputs.firstOrNull() ?: return
         if (!out.requiresGrad && inputs.none { it.requiresGrad }) return
         val backward = buildBackward(operation, inputs, out) ?: return
@@ -519,6 +533,11 @@ public class DefaultGradientTape(
     override fun recordTrace(trace: OpTrace) {
         if (!isRecording || _recordingStrategy is sk.ainet.tape.NoOpRecordingStrategy) return
         if (suppressCount > 0) return
+        // A tape that records the backward pass keeps the traces of the forward pass too: the
+        // graph of an export is both. A gradient tape otherwise keeps backward rules only.
+        if (recordBackwardPass) super.recordTrace(trace)
+        // The operations of the backward pass are not differentiated again.
+        if (inRecordedBackward) return
         
         // Ensure tensors in trace are registered in our session
         // This is crucial for computeGradients to find them using its own session
@@ -1748,7 +1767,7 @@ public class DefaultGradientTape(
 
     private fun <T : DType, V> logSoftmaxGrad(upstream: Tensor<T, V>, logOutput: Tensor<T, V>, dim: Int): Tensor<T, V> {
         val d = if (dim < 0) dim + logOutput.rank else dim
-        val softmaxApprox = expTensor(logOutput)
+        val softmaxApprox = logOutput.ops.exp(logOutput)
         val sum = upstream.ops.sum(upstream, d)
         val expanded = broadcastToInput(sum, logOutput, d)
         val scaled = softmaxApprox.ops.multiply(softmaxApprox, expanded)
